@@ -2,16 +2,23 @@ package com.property.management.service;
 
 import com.property.management.dto.*;
 import com.property.management.entity.*;
+import com.property.management.lock.DistributedLock;
+import com.property.management.lock.LockAcquisitionException;
 import com.property.management.repository.*;
+import com.property.management.websocket.WebSocketMessage;
+import com.property.management.websocket.WebSocketService;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 public class RepairService {
 
@@ -36,7 +43,18 @@ public class RepairService {
     @Autowired
     private UserRepository userRepository;
 
-    @Transactional
+    @Autowired
+    private DistributedLock distributedLock;
+
+    @Autowired
+    private WebSocketService webSocketService;
+
+    private static final String LOCK_PREFIX = "repair:order:";
+    private static final long LOCK_WAIT_TIME = 3;
+    private static final long LOCK_LEASE_TIME = 10;
+    private static final TimeUnit LOCK_TIME_UNIT = TimeUnit.SECONDS;
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public RepairOrderResponse createRepairOrder(String username, RepairOrderRequest request) {
         User user = userRepository.findByUsername(username)
             .orElseThrow(() -> new RuntimeException("用户不存在"));
@@ -63,6 +81,7 @@ public class RepairService {
             }
         }
 
+        log.info("创建报修单成功，ID: {}", savedOrder.getId());
         return convertToResponse(savedOrder);
     }
 
@@ -93,8 +112,29 @@ public class RepairService {
         return convertToResponse(repairOrder);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.SERIALIZABLE, rollbackFor = Exception.class)
     public RepairOrderResponse assignWorkOrder(String username, AssignWorkOrderRequest request) {
+        String lockKey = LOCK_PREFIX + request.getRepairOrderId();
+        
+        try {
+            return distributedLock.executeWithLock(
+                lockKey,
+                LOCK_WAIT_TIME,
+                LOCK_LEASE_TIME,
+                LOCK_TIME_UNIT,
+                () -> doAssignWorkOrder(username, request),
+                "工单分配中，请稍后重试"
+            );
+        } catch (LockAcquisitionException e) {
+            log.error("获取分布式锁失败，lockKey: {}", lockKey, e);
+            throw e;
+        }
+    }
+
+    private RepairOrderResponse doAssignWorkOrder(String username, AssignWorkOrderRequest request) {
+        log.info("开始分配工单，repairOrderId: {}, assignedToStaffId: {}", 
+            request.getRepairOrderId(), request.getAssignedToStaffId());
+
         User user = userRepository.findByUsername(username)
             .orElseThrow(() -> new RuntimeException("用户不存在"));
         
@@ -105,7 +145,12 @@ public class RepairService {
             .orElseThrow(() -> new RuntimeException("报修单不存在"));
 
         if (repairOrder.getStatus() != RepairOrder.Status.PENDING) {
-            throw new RuntimeException("该报修单已被分配或处理");
+            throw new RuntimeException("该报修单已被分配或处理，当前状态: " + repairOrder.getStatus());
+        }
+
+        Optional<WorkOrder> existingWorkOrder = workOrderRepository.findByRepairOrder(repairOrder);
+        if (existingWorkOrder.isPresent()) {
+            throw new RuntimeException("该报修单已存在工单，请勿重复派单");
         }
 
         Staff assignedTo = staffRepository.findById(request.getAssignedToStaffId())
@@ -117,7 +162,7 @@ public class RepairService {
         workOrder.setAssignedBy(assignedBy);
         workOrder.setStatus(WorkOrder.Status.ASSIGNED);
 
-        workOrderRepository.save(workOrder);
+        workOrder = workOrderRepository.save(workOrder);
 
         repairOrder.setStatus(RepairOrder.Status.ASSIGNED);
         repairOrderRepository.save(repairOrder);
@@ -129,7 +174,25 @@ public class RepairService {
         progress.setCreatedBy(user);
         workOrderProgressRepository.save(progress);
 
-        return convertToResponse(repairOrder);
+        log.info("工单分配成功，workOrderId: {}, assignedTo: {}", 
+            workOrder.getId(), assignedTo.getUser().getRealName());
+
+        RepairOrderResponse response = convertToResponse(repairOrder);
+
+        try {
+            webSocketService.notifyWorkOrderAssigned(
+                workOrder.getId(),
+                assignedTo.getUser().getId(),
+                response
+            );
+            
+            webSocketService.notifyRepairStatusUpdate(repairOrder.getId(), response);
+            log.info("WebSocket消息推送成功");
+        } catch (Exception e) {
+            log.error("WebSocket消息推送失败", e);
+        }
+
+        return response;
     }
 
     public List<RepairOrderResponse> getMyWorkOrders(String username) {
@@ -145,26 +208,38 @@ public class RepairService {
             .collect(Collectors.toList());
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public RepairOrderResponse updateWorkOrderProgress(String username, UpdateProgressRequest request) {
+        log.info("更新工单进度，workOrderId: {}, status: {}", 
+            request.getWorkOrderId(), request.getStatus());
+
         User user = userRepository.findByUsername(username)
             .orElseThrow(() -> new RuntimeException("用户不存在"));
         
         WorkOrder workOrder = workOrderRepository.findById(request.getWorkOrderId())
             .orElseThrow(() -> new RuntimeException("工单不存在"));
 
-        workOrder.setStatus(request.getStatus());
+        if (request.getStatus() == null) {
+            throw new RuntimeException("状态不能为空");
+        }
+
+        if (workOrder.getStatus() == WorkOrder.Status.COMPLETED) {
+            throw new RuntimeException("工单已完成，无法更新进度");
+        }
 
         if (request.getStatus() == WorkOrder.Status.COMPLETED) {
             workOrder.setCompletedAt(LocalDateTime.now());
             workOrder.getRepairOrder().setStatus(RepairOrder.Status.COMPLETED);
-            repairOrderRepository.save(workOrder.getRepairOrder());
         } else if (request.getStatus() == WorkOrder.Status.IN_PROGRESS) {
+            if (workOrder.getStatus() == WorkOrder.Status.COMPLETED) {
+                throw new RuntimeException("已完成的工单不能重新处理");
+            }
             workOrder.getRepairOrder().setStatus(RepairOrder.Status.IN_PROGRESS);
-            repairOrderRepository.save(workOrder.getRepairOrder());
         }
 
+        workOrder.setStatus(request.getStatus());
         workOrderRepository.save(workOrder);
+        repairOrderRepository.save(workOrder.getRepairOrder());
 
         WorkOrderProgress progress = new WorkOrderProgress();
         progress.setWorkOrder(workOrder);
@@ -173,7 +248,19 @@ public class RepairService {
         progress.setCreatedBy(user);
         workOrderProgressRepository.save(progress);
 
-        return convertToResponse(workOrder.getRepairOrder());
+        log.info("工单进度更新成功，workOrderId: {}, status: {}", 
+            workOrder.getId(), request.getStatus());
+
+        RepairOrderResponse response = convertToResponse(workOrder.getRepairOrder());
+
+        try {
+            webSocketService.notifyWorkOrderProgress(workOrder.getId(), response);
+            webSocketService.notifyRepairStatusUpdate(workOrder.getRepairOrder().getId(), response);
+        } catch (Exception e) {
+            log.error("WebSocket消息推送失败", e);
+        }
+
+        return response;
     }
 
     public List<Staff> getAllStaff() {
