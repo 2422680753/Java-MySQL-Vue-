@@ -74,22 +74,32 @@
             <el-breadcrumb-item v-if="currentTitle !== '首页'">{{ currentTitle }}</el-breadcrumb-item>
           </el-breadcrumb>
         </div>
-        <div class="user-info">
-          <el-dropdown @command="handleCommand">
-            <span class="user-dropdown">
-              <el-avatar :size="32" :src="avatarUrl">
-                <el-icon><User /></el-icon>
-              </el-avatar>
-              <span class="username">{{ realName }}</span>
-              <el-icon><ArrowDown /></el-icon>
-            </span>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item command="profile">个人信息</el-dropdown-item>
-                <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+        <div class="header-right">
+          <el-badge :value="wsStore.unreadCount" :hidden="!wsStore.hasUnread" class="notification-badge">
+            <el-button type="text" @click="showNotifications">
+              <el-icon :size="20"><Bell /></el-icon>
+            </el-button>
+          </el-badge>
+          
+          <el-divider direction="vertical" />
+          
+          <div class="user-info">
+            <el-dropdown @command="handleCommand">
+              <span class="user-dropdown">
+                <el-avatar :size="32" :src="avatarUrl">
+                  <el-icon><User /></el-icon>
+                </el-avatar>
+                <span class="username">{{ realName }}</span>
+                <el-icon><ArrowDown /></el-icon>
+              </span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="profile">个人信息</el-dropdown-item>
+                  <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </div>
       </el-header>
       
@@ -101,14 +111,16 @@
 </template>
 
 <script setup>
-import { computed, watch } from 'vue'
+import { computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '../stores/user'
-import { ElMessageBox } from 'element-plus'
+import { useWebSocketStore } from '../stores/websocket'
+import { ElMessageBox, ElDrawer } from 'element-plus'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
+const wsStore = useWebSocketStore()
 
 const userRole = computed(() => userStore.role)
 const realName = computed(() => userStore.realName)
@@ -121,6 +133,37 @@ const currentTitle = computed(() => {
   return matchedRoute.meta?.title || '首页'
 })
 
+function showNotifications() {
+  ElDrawer({
+    title: '消息通知',
+    width: 400,
+    direction: 'rtl',
+    content: () => h('div', { style: 'padding: 20px' }, [
+      h('h3', '工单消息'),
+      ...wsStore.workOrderMessages.map(msg => h('div', { 
+        key: msg.id, 
+        style: `padding: 10px; margin: 10px 0; border-left: 4px solid ${msg.read ? '#909399' : '#409EFF'}; background: #f5f7fa; border-radius: 4px;` 
+      }, [
+        h('p', { style: 'margin: 0; font-weight: bold;' }, msg.content),
+        h('p', { style: 'margin: 5px 0 0; color: #909399; font-size: 12px;' }, msg.timestamp)
+      ])),
+      h('h3', { style: 'margin-top: 20px;' }, '支付消息'),
+      ...wsStore.paymentMessages.map(msg => h('div', { 
+        key: msg.id, 
+        style: `padding: 10px; margin: 10px 0; border-left: 4px solid ${msg.read ? '#909399' : '#67C23A'}; background: #f5f7fa; border-radius: 4px;` 
+      }, [
+        h('p', { style: 'margin: 0; font-weight: bold;' }, msg.content),
+        h('p', { style: 'margin: 5px 0 0; color: #909399; font-size: 12px;' }, msg.timestamp)
+      ]))
+    ]),
+    onClose: () => {
+      wsStore.markAllAsRead()
+    }
+  })
+}
+
+import { h } from 'vue'
+
 function handleCommand(command) {
   if (command === 'logout') {
     ElMessageBox.confirm('确定要退出登录吗？', '提示', {
@@ -128,11 +171,36 @@ function handleCommand(command) {
       cancelButtonText: '取消',
       type: 'warning'
     }).then(() => {
+      wsStore.disconnectWebSocket()
       userStore.logoutAction()
       router.push('/login')
     }).catch(() => {})
   }
 }
+
+watch(
+  () => userStore.isAuthenticated,
+  (isAuthenticated) => {
+    if (isAuthenticated) {
+      console.log('用户已登录，连接WebSocket...')
+      wsStore.connectWebSocket()
+    } else {
+      console.log('用户未登录，断开WebSocket...')
+      wsStore.disconnectWebSocket()
+    }
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  if (userStore.isAuthenticated) {
+    wsStore.connectWebSocket()
+  }
+})
+
+onUnmounted(() => {
+  wsStore.disconnectWebSocket()
+})
 </script>
 
 <style scoped>
@@ -174,6 +242,15 @@ function handleCommand(command) {
 
 .breadcrumb {
   flex: 1;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+}
+
+.notification-badge {
+  cursor: pointer;
 }
 
 .user-info {

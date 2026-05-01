@@ -36,3 +36,31 @@ jwt:
 file:
   upload:
     path: uploads/
+
+spring:
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      password: 
+      database: 0
+      timeout: 10000ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-wait: -1ms
+          max-idle: 8
+          min-idle: 0
+
+websocket:
+  enabled: true
+
+redisson:
+  singleServerConfig:
+    address: redis://localhost:6379
+    database: 0
+    connectionMinimumIdleSize: 5
+    connectionPoolSize: 10
+    idleConnectionTimeout: 10000
+    connectTimeout: 10000
+    timeout: 3000
